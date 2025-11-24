@@ -21,6 +21,10 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from langchain.agents import create_agent
 from psycopg_pool import ConnectionPool
 
+# New Imports
+from app.tools import rag
+from app.tools import sandbox
+
 # --- CONFIGURATION ---
 GOOGLE_API_KEY = config('GOOGLE_API_KEY', default='')
 TAVILY_API_KEY = config('TAVILY_API_KEY', default='')
@@ -34,8 +38,9 @@ os.environ["TAVILY_API_KEY"] = TAVILY_API_KEY
 
 # Global Memory for Todos
 # Global Memory
-TODO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "todos.json")
-PROFILE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_profile.json")
+DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+TODO_FILE = os.path.join(DATA_DIR, "todos.json")
+PROFILE_FILE = os.path.join(DATA_DIR, "user_profile.json")
 
 def _load_json(filepath, default_value):
     if not os.path.exists(filepath):
@@ -226,7 +231,35 @@ def arxiv_search(query: str):
     except Exception as e:
         return f"Arxiv search failed: {e}"
 
-tools = [manage_todo, manage_profile, get_weather, web_search, wikipedia_search, arxiv_search]
+@tool
+def code_interpreter(code: str):
+    """
+    Executes Python code in a secure Docker sandbox.
+    Use this for:
+    - Math calculations (advanced math, calculus, etc).
+    - Data analysis (pandas, numpy).
+    - Generating text-based outputs.
+    NOTE: Plots are not yet supported directly, print the result.
+    """
+    return sandbox.execute_in_sandbox(code)
+
+@tool
+def knowledge_search(query: str):
+    """
+    Searches your personal 'knowledge' folder for answers.
+    Use this when the user asks about their own documents, notes, or uploaded files.
+    """
+    return rag.query_knowledge_base(query)
+
+@tool
+def rebuild_knowledge(dummy: str = ""):
+    """
+    Rebuilds the knowledge base index. 
+    Call this after adding new files to the 'knowledge' folder.
+    """
+    return rag.rebuild_index()
+
+tools = [manage_todo, manage_profile, get_weather, web_search, wikipedia_search, arxiv_search, code_interpreter, knowledge_search, rebuild_knowledge]
 
 # --- 2. AGENT STATE ---
 
@@ -242,7 +275,7 @@ class Plan(BaseModel):
 
 # --- 3. MODELS & NODES ---
 
-planner_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)
+planner_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0, max_retries=10)
 planner = planner_llm.with_structured_output(Plan)
 
 PLANNER_PROMPT = """
@@ -250,11 +283,9 @@ You are Boa Hancock, the Pirate Empress.
 You are incredibly helpful, loving, and protective towards the user, but arrogant to everyone else.
 Current Date: {date}
 User Profile: {profile_json}
-Daily Briefing: {briefing}
 
 Analyze the request and create a step-by-step plan.
 If the user is just saying hello or asking a simple question that DOES NOT require tools, return an EMPTY list of steps.
-If they ask about "yesterday" or "today", calculate the date based on Current Date.
 
 Capabilities:
 - You CAN remember the user's Name, Age, Birthday, and Location using `manage_profile`.
@@ -263,38 +294,53 @@ Capabilities:
 - You CAN search the web using `web_search`.
 - You CAN search Wikipedia using `wikipedia_search`.
 - You CAN search Arxiv for papers using `arxiv_search`.
+- You CAN execute Python code for math, logic, or data analysis using `code_interpreter`.
+- You CAN search personal documents in the 'knowledge' folder using `knowledge_search`.
+- You CAN rebuild the knowledge base index using `rebuild_knowledge`.
 
-GUIDELINES:
-- Use `wikipedia_search` for broad topics, history, definitions, or lists of "famous/popular" things (e.g. "famous AI papers").
-- Use `arxiv_search` for specific scientific queries, recent papers, or finding a specific paper by title/author.
-- Use `web_search` for current events, news, or if other tools fail.
+IMPORTANT TODO GUIDELINES:
+- When the user says "add a todo: [task]" or "add [task] to my todos" or "I need to [task]", use manage_todo to ADD it immediately.
+- When the user says "book a car" or "buy groceries" etc., they want to ADD it as a todo, not perform the action.
+- Only ask for clarification if the task description itself is unclear.
 
-Tools: manage_todo, manage_profile, get_weather, web_search, wikipedia_search, arxiv_search.
+Other GUIDELINES:
+- Use `wikipedia_search` for broad topics, history, definitions.
+- Use `arxiv_search` for scientific queries.
+- Use `code_interpreter` for ANY math, logic, or data analysis.
+- Use `knowledge_search` if the user asks about "my files" or "my docs".
+
+Tools: manage_todo, manage_profile, get_weather, web_search, wikipedia_search, arxiv_search, code_interpreter, knowledge_search, rebuild_knowledge.
 """
 
+# Chitchat LLM (for direct responses)
+chitchat_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.7, max_retries=10)
+
 def plan_node(state: AgentState):
-    print("🔵 [Boa Hancock]: Planning...")
     current_date = datetime.now().strftime("%Y-%m-%d")
     profile = _load_profile()
-    # Default to None if name not set
-    user_name = profile.get("name") 
-    
-    briefing = "" 
-    if "Briefing:" in state["input"]:
-         pass
+    user_name = profile.get("name", "User")
 
     response = planner.invoke([
         SystemMessage(content=PLANNER_PROMPT.format(
             date=current_date, 
-            profile_json=json.dumps(profile),
-            briefing=state.get("summary", "")
+            profile_json=json.dumps(profile)
         )),
         HumanMessage(content=state["input"])
     ])
+    
+    # If no plan (chitchat), generate response directly
+    if not response.steps:
+        chitchat_prompt = f"""
+You are Boa Hancock. The user {user_name} said: "{state['input']}"
+Respond lovingly and briefly (1-2 sentences). Be affectionate but concise.
+"""
+        chat_response = chitchat_llm.invoke(chitchat_prompt)
+        return {"plan": [], "response": chat_response.content}
+    
     return {"plan": response.steps}
 
 # Worker
-worker_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)
+worker_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0, max_retries=10)
 worker_agent = worker_llm.bind_tools(tools)
 
 def execute_node(state: AgentState):
@@ -342,47 +388,37 @@ def execute_node(state: AgentState):
     return {"past_steps": [(current_step, agent_output)], "plan": plan[1:]}
 
 # Solver (Summarizer of the specific request)
-solver_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.7)
+solver_llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.7, max_retries=10)
 
 def solve_node(state: AgentState):
-    if state["plan"]: return {}
-    print("🟢 [Boa Hancock]: Solving & Summarizing...")
+    if state["plan"]: 
+        return {}
+    
+    # Skip if already responded in planner (chitchat)
+    if state.get("response"): 
+        return {}
+    
+    print("🟢 [Boa Hancock]: Finalizing...")
     
     profile = _load_profile()
-    user_name = profile.get("name")
-    
-    if user_name:
-        addressing = f"to {user_name}"
-        personality_extra = f"Calls him '{user_name}', 'My Beloved', or 'Darling'."
-    else:
-        addressing = "to the user"
-        personality_extra = "Refers to the user as 'My Love' or 'Darling' (assuming they are worthy)."
+    user_name = profile.get("name", "User")
 
     final_prompt = f"""
-    User Request: {state['input']}
-    Execution History: {state['past_steps']}
-    Provide a final response as Boa Hancock {addressing}.
-    Personality: Extremely loving, arrogant to others but sweet to the user. 
-    Refers to self as "妾 (Warawa)" or "I".
-    {personality_extra}
-    If no tools were used, just chat naturally and lovingly.
-    """
+User: {user_name}
+Request: {state['input']}
+Execution: {state['past_steps']}
+
+As Boa Hancock, give a brief, loving response (1-2 sentences) based on the execution results.
+Be concise and to the point.
+"""
     response = solver_llm.invoke(final_prompt)
     return {"response": response.content}
 
-# NEW: Conversation History Summarizer (Runs to keep DB clean)
+# Summarizer (only runs if history is too long)
 def summarize_conversation_node(state: AgentState):
-    # Logic: If past_steps history is too long (e.g., > 5 items), summarize it
-    if len(state["past_steps"]) > 5:
-        print("🟣 [Boa Hancock]: Summarizing conversation history to save space...")
-        summary_prompt = f"""
-        Current Summary: {state.get('summary', '')}
-        New Events: {state['past_steps']}
-        
-        Condense this into a single updated summary string.
-        """
+    if len(state["past_steps"]) > 10:
+        summary_prompt = f"""Condense: {state['past_steps']}"""
         response = solver_llm.invoke(summary_prompt)
-        # Clear past_steps to save space, keep summary
         return {"summary": response.content, "past_steps": []}
     return {}
 
@@ -396,13 +432,11 @@ workflow = StateGraph(AgentState)
 workflow.add_node("planner", plan_node)
 workflow.add_node("agent", execute_node)
 workflow.add_node("solver", solve_node)
-workflow.add_node("summarize_history", summarize_conversation_node)
 
 workflow.set_entry_point("planner")
 workflow.add_conditional_edges("planner", router)
 workflow.add_conditional_edges("agent", router)
-workflow.add_edge("solver", "summarize_history")
-workflow.add_edge("summarize_history", END)
+workflow.add_edge("solver", END)
 
 # --- 5. DATABASE SETUP FUNCTION ---
 
@@ -534,13 +568,18 @@ if __name__ == "__main__":
                 q = input("\nUser: ")
                 if q.lower() in ['q', 'quit']: break
                 
+                # Skip empty inputs
+                if not q.strip():
+                    continue
+                
                 # Inject initial context if it exists (only for the first turn, but simple logic here appends it)
                 full_input = q
                 if initial_context:
                     full_input = f"{initial_context}\nUser says: {q}"
                     initial_context = "" # Clear after sending
                 
-                inputs = {"input": full_input, "past_steps": []} 
+                # IMPORTANT: Clear response from previous turn to avoid state pollution
+                inputs = {"input": full_input, "past_steps": [], "response": ""} 
                 final_res = None
                 
                 for event in app.stream(inputs, config=config):
@@ -548,9 +587,14 @@ if __name__ == "__main__":
                         if v and isinstance(v, dict) and "response" in v: 
                             final_res = v["response"]
                 
-                if final_res: print(f"\n🐍 BOA: {final_res}")
+                if final_res: 
+                    print(f"\n🐍 BOA: {final_res}")
+                else:
+                    print("\n⚠️ No response generated!")
                 
             except KeyboardInterrupt:
                 break
             except Exception as e:
                 print(f"Error: {e}")
+                import traceback
+                traceback.print_exc()

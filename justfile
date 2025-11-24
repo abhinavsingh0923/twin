@@ -4,35 +4,26 @@ set shell := ["powershell", "-NoProfile", "-Command"]
 default:
     @just --list
 
-# Run the main Orion agent
+# Run the Boa Hancock chatbot
 run:
-    uv run main.py
+    uv run -m app.main
 
 # Alias for run
 start: run
 
+# Testing & Validation
+# ===================
+
+# Verify RAG and Code Interpreter features
+verify:
+    uv run scripts/verify.py
+
+# Run comprehensive feature tests
+test:
+    uv run scripts/test_all_features.py
+
 # Database Management
 # ==================
-
-# Test database connection
-test-db:
-    uv run test_connection.py
-
-# Connect to PostgreSQL database via psql
-db-shell:
-    docker exec -it orion_postgres psql -U postgres -d orion_db
-
-# Show database tables
-db-tables:
-    docker exec orion_postgres psql -U postgres -d orion_db -c "\dt"
-
-# Show database info
-db-info:
-    docker exec orion_postgres psql -U postgres -d orion_db -c "\d checkpoints"
-    docker exec orion_postgres psql -U postgres -d orion_db -c "\d checkpoint_writes"
-
-# Docker Management
-# =================
 
 # Start PostgreSQL database
 db-up:
@@ -48,15 +39,38 @@ db-restart:
 
 # View PostgreSQL logs
 db-logs:
-    docker logs -f orion_postgres
+    docker logs -f twin_postgres
 
 # View PostgreSQL status
 db-status:
-    docker ps --filter name=orion_postgres
+    docker ps --filter name=twin_postgres
+
+# Connect to PostgreSQL database via psql
+db-shell:
+    docker exec -it twin_postgres psql -U postgres -d postgres
+
+# Show database tables
+db-tables:
+    docker exec twin_postgres psql -U postgres -d postgres -c "\dt"
 
 # Remove database and volumes (WARNING: deletes all data)
 db-clean:
     docker-compose down -v
+
+# Docker Sandbox Management
+# ========================
+
+# Build the code interpreter sandbox image
+sandbox-build:
+    docker build -t twin-sandbox ./sandbox
+
+# Remove the sandbox container
+sandbox-clean:
+    docker rm -f twin-sandbox-runner
+
+# Remove sandbox image
+sandbox-remove:
+    docker rmi twin-sandbox
 
 # Development Utilities
 # ===================
@@ -65,38 +79,31 @@ db-clean:
 install:
     uv sync
 
-# Run src/main.py
-src:
-    uv run src/main.py
+# Knowledge Base Management
+# ========================
 
-# Run src/search.py
-search:
-    uv run src/search.py
-
-# Run src/weather.py
-weather:
-    uv run src/weather.py
-
-# Testing & Validation
-# ===================
-
-# Run all setup steps (first time setup)
-setup: db-up
-    @echo "✅ Setup complete! Run 'just run' to start the agent"
+# Show files in knowledge directory
+kb-list:
+    Get-ChildItem -Path data/knowledge -Recurse
 
 # Health check - verify everything is working
-health: db-status test-db
+health: db-status
     @echo "✅ Health check complete"
-
-# Clean and reset everything
-reset: db-clean db-up
-    @echo "✅ Database reset complete"
 
 # Quick Commands
 # =============
 
+# First time setup
+setup: db-up install
+    @echo "✅ Setup complete! Run 'just run' to start the chatbot"
+
+# Clean and reset everything
+reset: db-clean sandbox-clean db-up
+    @echo "✅ Reset complete"
+
 # Stop everything
 stop: db-down
+    @echo "✅ Stopped all services"
 
 # View all logs
 logs: db-logs

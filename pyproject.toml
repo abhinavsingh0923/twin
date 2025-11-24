@@ -17,4 +17,10 @@ dependencies = [
     "tavily-python>=0.7.13",
     "wikipedia>=1.4.0",
     "arxiv>=2.1.0",
+    "docker>=7.0.0",
+    "faiss-cpu>=1.7.4",
+    "pypdf>=3.17.0",
+    "matplotlib>=3.8.0",
+    "scipy>=1.11.0",
+    "sympy>=1.12",
 ]
